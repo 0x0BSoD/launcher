@@ -1,0 +1,177 @@
+/// Icon pixels for catalog items: themed SVG/PNG files on Linux, bundle icons via `sips` on macOS.
+namespace launcher.icons
+
+pub const SIDE: u64 = 64
+
+pub struct Pixels { pub w: u64, pub h: u64, pub rgba: Vec<u8> }
+
+pub struct Loaded { pub item: u64, pub pixels: Pixels }
+
+/// Where icons come from, read from the environment up front: workers cannot reach `std.sys.Env`.
+pub struct Source { pub dirs: Vec<str>, pub theme: str, pub cache: str }
+
+pub fn Source.detect() -> Source needs { std.sys.Env, std.sys.Fs } {
+    let cache = launcher.config.xdg_dir(std.sys.Env.var("XDG_CACHE_HOME"), std.sys.Env.var("HOME"), ".cache") ?? "/tmp"
+    Source {
+        dirs: launcher.catalog.data_dirs(), theme: gtk_setting("gtk-icon-theme-name") ?? "hicolor"
+        cache: std.path.join(cache, "launcher/icons")
+    }
+}
+
+/// Sends every icon that loads, stopping early once `stop` is set.
+pub fn load_all(names: Vec<str>, source: Source, out: std.sync.Channel<Loaded>, stop: Atomic<bool>) needs { std.sys.Fs, std.sys.Process } {
+    let mac = std.os.target() is .MacOs
+    let files: Map<str, str> = if mac { Map.new() } else { theme_files(source.dirs, source.theme, names) }
+    for i in 0..names.len() {
+        if stop.load(.Acquire) { return }
+        if names[i].is_empty() { continue }
+        let file: Option<str> = if mac { bundle_png(names[i], source.cache) }
+            else if names[i].starts_with("/") { .Some(names[i].clone()) }
+            else { files.lookup(names[i]) }
+        if file is .Some(path) && decode(path) is .Some(pixels) {
+            let _ = out.try_send(Loaded { item: i, pixels })
+        }
+    }
+}
+
+pub fn decode(path: str) -> Option<Pixels> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    if path.ends_with(".svg") {
+        let drawn: Option<svg.Surface> = try svg.render(bytes, SIDE, SIDE)
+        let .Some(s) = move drawn else { return .None }
+        return .Some(Pixels { w: s.width, h: s.height, rgba: move s.pixels })
+    }
+    let decoded: Option<image.Image> = try fit(bytes)
+    let .Some(img) = move decoded else { return .None }
+    .Some(Pixels { w: img.w.to_u64(), h: img.h.to_u64(), rgba: move img.pixels })
+}
+
+priv fn fit(bytes: [u8]) -> image.Image fails { image.Error } {
+    let img = image.decode(bytes, image.Caps.default())?
+    let side = SIDE.to_u32()
+    if img.w > side || img.h > side { image.resize(img, side, side)? } else { img }
+}
+
+/// A value from GTK 3's `settings.ini`, which desktops keep in step with the chosen theme.
+pub fn gtk_setting(key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = launcher.config.xdg_dir(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"), ".config") else { return .None }
+    ini_value(std.sys.Fs.read_text(std.path.join(dir, "gtk-3.0/settings.ini")) ?? "", key)
+}
+
+priv fn ini_value(text: str, key: str) -> Option<str> {
+    for line in text.lines() {
+        let eq = line.find("=") ?? line.len()
+        if eq < line.len() && line[0..eq].trim() == key { return .Some(line[eq + 1..line.len()].trim()) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Rank { theme: u64, fit: u64 }
+
+/// Maps each wanted icon name to its best file: nearest theme in the inheritance chain first, then
+/// scalable, then the size closest to `SIDE`.
+// shortcut: sizes come from directory names, not index.theme; read the index if a theme names them otherwise.
+pub fn theme_files(dirs: Vec<str>, theme: str, names: Vec<str>) -> Map<str, str> needs { std.sys.Fs } {
+    let wanted: Set<str> = Set.new()
+    for name in names { if !name.is_empty() && !name.starts_with("/") { wanted.insert(name.clone()) } }
+    let chain: Vec<str> = [theme.clone()]
+    let at: u64 = 0
+    while at < chain.len() {
+        for dir in dirs {
+            let index = std.sys.Fs.read_text("$dir/icons/${chain[at]}/index.theme") ?? ""
+            let parents = ini_value(index, "Inherits") ?? ""
+            for parent in parents.split(",") {
+                let name = parent.trim()
+                if !name.is_empty() && name != "hicolor" && !chain.contains(name) { chain.push(name) }
+            }
+        }
+        at += 1
+    }
+    if !chain.contains("hicolor") { chain.push("hicolor") }
+    let best: Map<str, Rank> = Map.new()
+    let files: Map<str, str> = Map.new()
+    for t in 0..chain.len() {
+        for dir in dirs {
+            let root = "$dir/icons/${chain[t]}"
+            for outer in subdirs(root) {
+                for inner in subdirs("$root/$outer") {
+                    collect("$root/$outer/$inner", wanted, Rank { theme: t, fit: size_fit(outer, inner) }, mut best, mut files)
+                }
+            }
+        }
+    }
+    for dir in dirs { collect("$dir/pixmaps", wanted, Rank { theme: chain.len(), fit: 0 }, mut best, mut files) }
+    files
+}
+
+priv fn listing(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn subdirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    [e.name.clone() for e in listing(dir) if !(e.kind is .File) && !e.name.contains("@")]
+}
+
+priv fn size_fit(outer: str, inner: str) -> u64 {
+    if outer == "scalable" || inner == "scalable" { return 0 }
+    if outer == "symbolic" || inner == "symbolic" { return 5000 }
+    for part in [outer.clone(), inner.clone()] {
+        let digits = part[0..(part.find("x") ?? part.len())].clone()
+        let size = std.num.parse_u64(digits) ?? 0
+        if size >= SIDE { return size - SIDE + 1 }
+        if size > 0 { return 1000 + SIDE - size }
+    }
+    4000
+}
+
+priv fn collect(dir: str, wanted: Set<str>, rank: Rank, mut best: Map<str, Rank>, mut files: Map<str, str>) needs { std.sys.Fs } {
+    for entry in listing(dir) {
+        if !entry.name.ends_with(".svg") && !entry.name.ends_with(".png") { continue }
+        // `Icon=` should name no extension, but some entries carry one.
+        for name in [entry.name[0..entry.name.len() - 4].clone(), entry.name.clone()] {
+            if !wanted.contains(name) { continue }
+            if best.lookup(name) is .Some(old) && (old.theme < rank.theme || (old.theme == rank.theme && old.fit <= rank.fit)) { continue }
+            best.insert(name.clone(), rank)
+            files.insert(name.clone(), "$dir/${entry.name}")
+        }
+    }
+}
+
+priv fn output(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = move ran else { return .None }
+    .Some(out.stdout.trim())
+}
+
+/// `app`'s icon as a cached PNG, rendered again once `Info.plist` is newer than the cache.
+priv fn bundle_png(app: str, cache: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let plist = "$app/Contents/Info.plist"
+    let cached = "$cache/blood-${app.hash()}.png"
+    if modified(plist) is .Some(changed) && modified(cached) is .Some(made) && made >= changed { return .Some(cached) }
+    let .Some(name) = output(["/usr/bin/plutil", "-extract", "CFBundleIconFile", "raw", "-expect", "string", "-n", "-o", "-", "--", plist]) else { return .None }
+    if name.is_empty() { return .None }
+    let file = if (try std.path.extension(name)) is .Ok(_) { name } else { "$name.icns" }
+    let paths: Option<(str, str)> = try icon_paths(app, file)
+    let .Some((resources, source)) = move paths else { return .None }
+    // The plist is untrusted: its icon must stay inside the bundle.
+    if !source.starts_with("$resources/") { return .None }
+    let made: Option<()> = try std.sys.Fs.make_dir_all(cache)
+    if made is .None { return .None }
+    if output(["/usr/bin/sips", "-s", "format", "png", "-Z", "64", source, "--out", cached.clone()]) is .None { return .None }
+    .Some(cached)
+}
+
+priv fn icon_paths(app: str, file: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let resources = std.sys.Fs.resolve("$app/Contents/Resources")?
+    let source = std.sys.Fs.resolve("$resources/$file")?
+    (resources, source)
+}
+
+priv fn modified(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(s) = st else { return .None }
+    .Some(s.modified.ns)
+}

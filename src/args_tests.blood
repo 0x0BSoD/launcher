@@ -1,0 +1,15 @@
+namespace launcher.args
+
+test "the rofi calls in use are understood" {
+    assert parse([])? == Args {}
+    assert parse(["-show", "drun"])? == Args {}
+    assert parse(["-dmenu", "-p", "clipboard"])? == Args { dmenu: true, prompt: "clipboard" }
+    assert parse(["-dmenu", "-i", "-no-custom", "-format", "i", "-theme", "x.rasi", "-p", "Power"])? == Args { dmenu: true, prompt: "Power", index: true, only_rows: true }
+    for bad in ["-p", "-wat"] { assert (try parse([bad.clone()])) is .Err(_) }
+}
+
+test "rows keep their exact bytes" {
+    let got = rows([49, 9, 255, 10, 10, 50])
+    assert got.len() == 3 && got[0] == [49, 9, 255] && got[1].is_empty() && got[2] == [50]
+    assert rows([]).is_empty()
+}

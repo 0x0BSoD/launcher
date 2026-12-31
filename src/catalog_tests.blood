@@ -1,0 +1,47 @@
+namespace launcher.catalog
+
+test "exec lines split into arguments and drop file codes" {
+    assert split_exec("firefox --name ff %U", "Firefox", "", "") == ["firefox", "--name", "ff"]
+    assert split_exec("\"/opt/my app/run\" \"a \\\"b\\\"\" 100%%", "", "", "") == ["/opt/my app/run", "a \"b\"", "100%"]
+    assert split_exec("app %i -t %c", "My App", "ico", "") == ["app", "--icon", "ico", "-t", "My App"]
+    assert split_exec("  ", "", "", "").is_empty()
+}
+
+test "entries are localized, filtered and shadowed by earlier directories" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        for dir in ["/home/applications/kde", "/usr/applications"] { std.sys.Fs.make_dir_all(dir)? }
+        let head = "[Desktop Entry]\nType=Application\n"
+        std.sys.write_text("/home/applications/a.desktop", "${head}Name=Files\nName[ru]=Файлы\nExec=files %F\nKeywords=manager;\n[Desktop Action x]\nName=Wrong\n")?
+        std.sys.write_text("/home/applications/gone.desktop", "${head}Name=Gone\nExec=x\nHidden=true\n")?
+        std.sys.write_text("/home/applications/kde/sub.desktop", "${head}Name=Sub\nExec=sub\n")?
+        std.sys.write_text("/usr/applications/a.desktop", "${head}Name=Old\nExec=old\n")?
+        std.sys.write_text("/usr/applications/gone.desktop", "${head}Name=Gone\nExec=x\n")?
+        std.sys.write_text("/usr/applications/gnome.desktop", "${head}Name=G\nExec=g\nOnlyShowIn=GNOME;\n")?
+        std.sys.write_text("/usr/applications/hypr.desktop", "${head}Name=H\nExec=h\nOnlyShowIn=Hyprland;\n")?
+        let errors: Vec<str> = []
+        let items = entries_in(["/home", "/usr", "/missing"], "ru_RU.UTF-8", "Hyprland", mut errors)
+        assert errors.is_empty()
+        let names = [item.name.clone() for item in items]
+        names.sort()
+        assert names == ["H", "Sub", "Файлы"]
+    }
+}
+
+test "bundles are found once and their contents are not scanned" {
+    provide { std.sys.MemFs } {
+        for dir in ["/A/Tools/Visual Studio Code.app/Contents/Helper.app", "/A/Safari.app"] { std.sys.Fs.make_dir_all(dir)? }
+        let errors: Vec<str> = []
+        let items = bundles_in(["/A", "/A", "/missing"], mut errors)
+        assert errors.is_empty() && items.len() == 2
+        let first = search(items, "vsc")
+        assert items[first[0]].name == "Visual Studio Code"
+        assert search(items, "SAFARI").len() == 1
+        assert search(items, "zzzzz").is_empty()
+        assert search(items, "  ").len() == 2
+    }
+}
+
+test "name matches rank above keyword matches" {
+    let items: Vec<Item> = [Item { name: "Firefox", extra: "browser" }, Item { name: "File Browser" }]
+    assert search(items, "browser") == [1, 0]
+}

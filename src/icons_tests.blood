@@ -1,0 +1,29 @@
+namespace launcher.icons
+
+test "the nearest theme wins, then scalable, then the closest size" {
+    provide { std.sys.MemFs } {
+        for dir in ["/d/icons/Mine/apps/scalable", "/d/icons/hicolor/48x48/apps", "/d/icons/hicolor/256x256/apps", "/d/pixmaps"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.write_text("/d/icons/Mine/index.theme", "[Icon Theme]\nInherits=hicolor\n")?
+        for file in [
+            "icons/Mine/apps/scalable/a.svg", "icons/hicolor/48x48/apps/a.png", "icons/hicolor/48x48/apps/b.png"
+            "icons/hicolor/256x256/apps/b.png", "pixmaps/b.png", "pixmaps/c.png"
+        ] { std.sys.write_text("/d/$file", "")? }
+        let files = theme_files(["/d"], "Mine", ["a", "b", "c.png", "none", ""])
+        assert files.lookup("a") == .Some("/d/icons/Mine/apps/scalable/a.svg")
+        assert files.lookup("b") == .Some("/d/icons/hicolor/256x256/apps/b.png")
+        assert files.lookup("c.png") == .Some("/d/pixmaps/c.png")
+        assert files.len() == 3
+    }
+}
+
+test "svg icons decode and broken files are skipped" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\" fill=\"#ff0000\"/></svg>")?
+        std.sys.write_text("/b.png", "nope")?
+        let .Some(px) = decode("/a.svg") else { assert false; return }
+        assert px.w == SIDE && px.rgba.len() == SIDE * SIDE * 4 && px.rgba[0] == 255
+        assert decode("/b.png") is .None && decode("/missing.png") is .None
+    }
+}

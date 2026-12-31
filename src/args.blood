@@ -1,0 +1,54 @@
+/// Command line: no arguments for applications, or the part of Rofi's `-dmenu` interface scripts use.
+namespace launcher.args
+
+@derive(Eq, Show)
+pub struct Args {
+    pub dmenu: bool = false
+    pub prompt: str = ""
+    /// `-format i`: print the row number instead of its text.
+    pub index: bool = false
+    /// `-no-custom`: Enter with no match does nothing instead of printing the query.
+    pub only_rows: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Usage { pub message: str }
+
+pub fn parse(argv: Vec<str>) -> Args fails { Usage } {
+    let args = Args {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let name = argv[i].clone()
+        let value: Option<str> = argv.get_cloned(i + 1)
+        i += 1
+        match name {
+            "-dmenu" => args.dmenu = true
+            "-no-custom" => args.only_rows = true
+            // Matching always ignores case.
+            "-i" => {}
+            "-p" | "-format" | "-show" | "-theme" => {
+                let .Some(v) = value else { fail Usage { message: "$name needs a value" } }
+                i += 1
+                if name == "-p" { args.prompt = v }
+                else if name == "-format" {
+                    if v != "i" && v != "s" { fail Usage { message: "-format supports only i and s" } }
+                    args.index = v == "i"
+                }
+                else if name == "-show" && v != "drun" { fail Usage { message: "-show supports only drun" } }
+            }
+            _ => fail Usage { message: "unknown option $name" }
+        }
+    }
+    args
+}
+
+/// Input rows as the exact bytes to print back, without their newlines.
+pub fn rows(input: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for i in 0..input.len() {
+        if input[i] == '\n' { out.push(input[start..i].to_vec()); start = i + 1 }
+    }
+    if start < input.len() { out.push(input[start..input.len()].to_vec()) }
+    out
+}

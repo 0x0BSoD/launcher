@@ -1,0 +1,101 @@
+/// `$XDG_CONFIG_HOME/launcher/config`: a flat file of `key: value` lines.
+namespace launcher.config
+
+@derive(Copy, Eq, Show)
+pub struct Palette {
+    pub background: u32
+    pub foreground: u32
+    pub accent: u32
+}
+
+// Catppuccin Mocha and Latte.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub round_edges: bool = true
+    pub dark: Palette = Palette { background: 0x1e1e2e, foreground: 0xcdd6f4, accent: 0x89b4fa }
+    pub light: Palette = Palette { background: 0xeff1f5, foreground: 0x4c4f69, accent: 0x1e66f5 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Invalid { pub line: u64 }
+
+pub fn Config.radius(c: Config) -> f32 { if c.round_edges { 16.0 } else { 0.0 } }
+
+/// The XDG base directory: the variable when absolute, otherwise `$HOME/fallback`.
+pub fn xdg_dir(xdg: Option<str>, home: Option<str>, fallback: str) -> Option<str> {
+    if xdg is .Some(dir) && dir.starts_with("/") { return .Some(dir.clone()) }
+    if home is .Some(dir) && dir.starts_with("/") { return .Some(std.path.join(dir, fallback)) }
+    .None
+}
+
+pub fn load() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(dir) = xdg_dir(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"), ".config") else { return Config {} }
+    let path = std.path.join(dir, "launcher/config")
+    try {
+        parse(std.sys.Fs.read_text(path)?)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => Config {}
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("$path: $kind; using defaults"); Config {} }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("$path: not UTF-8; using defaults"); Config {} }
+        Invalid { line } => { std.sys.Stdio.eprintln("$path: invalid configuration at line $line; using defaults"); Config {} }
+    }
+}
+
+/// A color's leading `#` is part of its value; an invalid color keeps the default with a warning.
+pub fn parse(contents: str) -> Config needs { std.sys.Stdio } fails { Invalid } {
+    let config = Config {}
+    let seen: Set<str> = Set.new()
+    let number: u64 = 0
+    for raw in contents.lines() {
+        number += 1
+        // Tabs separate like spaces.
+        let line = raw.replace("\t", " ").trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { fail Invalid { line: number } }
+        let key = line[0..colon].trim()
+        let words: Vec<str> = []
+        let rest = line[colon + 1..line.len()].clone()
+        for word in rest.split(" ") {
+            if !word.is_empty() { words.push(word.clone()) }
+        }
+        if words.len() > 1 && !words[1].starts_with("#") { fail Invalid { line: number } }
+        let value = if words.len() > 0 { words[0].clone() } else { "" }
+        if !seen.insert(key.clone()) { fail Invalid { line: number } }
+        if key == "roundEdges" {
+            if value != "true" && value != "false" { fail Invalid { line: number } }
+            config.round_edges = value == "true"
+            continue
+        }
+        let color = parse_color(value)
+        let slot = color ?? 0
+        let known = true
+        match key {
+            "dark.background" => if color is .Some(_) { config.dark.background = slot }
+            "dark.foreground" => if color is .Some(_) { config.dark.foreground = slot }
+            "dark.accent" => if color is .Some(_) { config.dark.accent = slot }
+            "light.background" => if color is .Some(_) { config.light.background = slot }
+            "light.foreground" => if color is .Some(_) { config.light.foreground = slot }
+            "light.accent" => if color is .Some(_) { config.light.accent = slot }
+            _ => known = false
+        }
+        if !known { fail Invalid { line: number } }
+        if color is .None { std.sys.Stdio.eprintln("invalid color for $key at line $number; using default") }
+    }
+    config
+}
+
+pub fn parse_color(value: str) -> Option<u32> {
+    let bytes = std.bytes.of_str(value)
+    if bytes.len() != 7 || bytes[0] != '#' { return .None }
+    let rgb: u32 = 0
+    for i in 1..7u64 {
+        let b = bytes[i]
+        let digit = if b >= '0' && b <= '9' { b - '0' }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { return .None }
+        rgb = rgb * 16 + digit.to_u32()
+    }
+    .Some(rgb)
+}
