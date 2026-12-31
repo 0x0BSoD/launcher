@@ -1,0 +1,73 @@
+namespace launcher
+
+fn menu(only_rows: bool) -> State {
+    let items: Vec<launcher.catalog.Item> = [launcher.catalog.Item { name: name.clone() } for name in ["Lock", "Suspend", "Logout"]]
+    State.new(launcher.args.Args { dmenu: true, only_rows }, move items, launcher.config.Config {}, false)
+}
+
+fn press(mut s: State, inputs: Vec<ui.Input>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let w = ui.Scene.open<Msg>(64, WIDTH, 400.0)
+    let sh = ui.FakeShell {}
+    ui.dispatch_with(mut w, mut s, .Start, draw, on)
+    for input in inputs {
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, input, draw, on)
+    }
+}
+
+test "typing filters and Enter answers with the original row" {
+    provide { std.sys.Host } {
+        let s = menu(true)
+        press(mut s, [.Commit { text: "log" }, .Key { key: .Enter }])
+        assert s.matches == [2] && s.answer == .Row(2) && s.closing
+    }
+}
+
+test "arrows move the selection and stop at both ends" {
+    provide { std.sys.Host } {
+        let s = menu(true)
+        press(mut s, [.Key { key: .Up }, .Key { key: .Down }, .Key { key: .Down }, .Key { key: .Down }, .Key { key: .Enter }])
+        assert s.answer == .Row(2)
+    }
+}
+
+test "Escape answers nothing" {
+    provide { std.sys.Host } {
+        let s = menu(true)
+        press(mut s, [.Key { key: .Escape }])
+        assert s.answer == .None && s.closing
+    }
+}
+
+test "unmatched text is an answer only when custom rows are allowed" {
+    provide { std.sys.Host } {
+        let strict = menu(true)
+        press(mut strict, [.Commit { text: "zzz" }, .Key { key: .Enter }])
+        assert strict.answer == .None && !strict.closing
+        let free = menu(false)
+        press(mut free, [.Commit { text: "zzz" }, .Key { key: .Enter }])
+        assert free.answer == .Custom("zzz")
+    }
+}
+
+test "a program that cannot start keeps the window open with an error" {
+    provide { std.sys.Host } {
+        let items: Vec<launcher.catalog.Item> = [launcher.catalog.Item { name: "Ghost", argv: ["/nonexistent/ghost"] }]
+        let s = State.new(launcher.args.Args {}, move items, launcher.config.Config {}, false)
+        press(mut s, [.Key { key: .Enter }])
+        assert s.error.contains("Ghost") && !s.closing
+    }
+}
+
+test "a started program is counted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launcher")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let items: Vec<launcher.catalog.Item> = [launcher.catalog.Item { name: "True", id: "true.desktop", argv: ["true"] }]
+        let s = State.new(launcher.args.Args {}, move items, launcher.config.Config {}, false)
+        s.history = std.path.join(std.r#test.TempDir.path(dir), "state/launches")
+        press(mut s, [.Key { key: .Enter }])
+        assert s.error.is_empty() && s.closing
+        assert std.sys.Fs.read_text(s.history)? == "1\ttrue.desktop\n"
+    }
+}

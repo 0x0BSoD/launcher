@@ -1,0 +1,25 @@
+namespace launcher.history
+
+test "starts are counted across reloads and bad lines are skipped" {
+    provide { std.sys.MemFs } {
+        assert load("/s/launcher/launches")?.len() == 0
+        for id in ["b.desktop", "/Applications/My App.app", "b.desktop"] { record("/s/launcher/launches", id)? }
+        let counts = load("/s/launcher/launches")?
+        assert counts.lookup("b.desktop") == .Some(2)
+        assert counts.lookup("/Applications/My App.app") == .Some(1)
+        std.sys.write_text("/bad", "junk\nx\ta\n3\tc\n")?
+        let kept = load("/bad")?
+        assert kept.len() == 1 && kept.lookup("c") == .Some(3)
+    }
+}
+
+test "frequent items come first and also win equal matches" {
+    let items: Vec<launcher.catalog.Item> = [launcher.catalog.Item { name: "Term $n", id: n.clone() } for n in ["a", "b", "c", "d"]]
+    let counts: Map<str, u64> = Map.new()
+    counts.insert("c", 5)
+    counts.insert("d", 1)
+    sort(mut items, counts)
+    let ids = [item.id.clone() for item in items]
+    assert ids == ["c", "d", "a", "b"]
+    assert launcher.catalog.search(items, "term") == [0, 1, 2, 3]
+}

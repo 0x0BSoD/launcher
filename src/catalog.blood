@@ -1,0 +1,263 @@
+/// What the launcher can start: `.app` bundles on macOS, `.desktop` entries on Linux.
+namespace launcher.catalog
+
+@derive(Eq, Show)
+pub struct Item {
+    pub name: str
+    /// Names the item across runs: the desktop file ID, or the bundle path on macOS.
+    pub id: str = ""
+    pub detail: str = ""
+    /// Also searched, ranked below any match in `name`.
+    pub extra: str = ""
+    /// An absolute path or a themed icon name; on macOS the bundle itself.
+    pub icon: str = ""
+    pub argv: Vec<str> = []
+}
+
+pub fn discover(mut errors: Vec<str>) -> Vec<Item> needs { std.sys.Env, std.sys.Fs } {
+    let items = if std.os.target() is .MacOs { bundles(mut errors) } else { entries(mut errors) }
+    items.sort_by { a, b =>
+        std.Ord.cmp(std.text.lower(a.name), std.text.lower(b.name))
+    }
+    items
+}
+
+pub fn search(items: Vec<Item>, query: str) -> Vec<u64> {
+    let needle = std.bytes.of_str(query.trim())
+    let hits: Vec<(i64, u64)> = []
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    for i in 0..items.len() {
+        if matcher.score_only(needle, std.bytes.of_str(items[i].name)) is .Some(score) {
+            hits.push((score + 100_000, i))
+        } else if matcher.score_only(needle, std.bytes.of_str(items[i].extra)) is .Some(score) {
+            hits.push((score, i))
+        }
+    }
+    // Ties keep catalog order.
+    hits.sort_by { a, b => if a.0 != b.0 { std.Ord.cmp(b.0, a.0) } else { std.Ord.cmp(a.1, b.1) } }
+    [hit.1 for hit in hits]
+}
+
+priv fn missing(e: std.sys.IoError) -> bool { e.kind is .NotFound }
+
+priv fn bundles(mut errors: Vec<str>) -> Vec<Item> needs { std.sys.Env, std.sys.Fs } {
+    let roots: Vec<str> = ["/Applications"]
+    if std.sys.Env.var("HOME") is .Some(home) { roots.push(std.path.join(home, "Applications")) }
+    bundles_in(move roots, mut errors)
+}
+
+pub fn bundles_in(move roots: Vec<str>, mut errors: Vec<str>) -> Vec<Item> needs { std.sys.Fs } {
+    let items: Vec<Item> = []
+    let pending = move roots
+    let seen: Set<str> = Set.new()
+    while (try pending.pop()).ok() is .Some(path) {
+        try {
+            let real = std.sys.Fs.resolve(path)?
+            if !(std.sys.Fs.stat(real)?.kind is .Dir) || !seen.insert(real) { continue }
+            let leaf = std.path.file_name(path) ?? ""
+            if std.text.ascii_lower_str(leaf).ends_with(".app") {
+                items.push(Item {
+                    name: leaf[0..leaf.len() - 4].clone(), id: path.clone(), detail: path.clone(), icon: path.clone()
+                    argv: ["/usr/bin/open", path.clone()]
+                })
+                continue
+            }
+            for entry in std.sys.Fs.list(path)? { pending.push(std.path.join(path, entry.name)) }
+        } catch {
+            e => if !missing(e) { errors.push("$path: ${e.kind}") }
+        }
+    }
+    items
+}
+
+/// `$XDG_DATA_HOME` then `$XDG_DATA_DIRS`, most important first.
+pub fn data_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    if launcher.config.xdg_dir(std.sys.Env.var("XDG_DATA_HOME"), std.sys.Env.var("HOME"), ".local/share") is .Some(home) { dirs.push(home) }
+    let shared = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    if shared.is_empty() { shared = "/usr/local/share:/usr/share" }
+    for dir in shared.split(":") { if dir.starts_with("/") && !dirs.contains(dir) { dirs.push(dir.clone()) } }
+    dirs
+}
+
+priv fn entries(mut errors: Vec<str>) -> Vec<Item> needs { std.sys.Env, std.sys.Fs } {
+    let locale = std.sys.Env.var("LC_ALL") ?? ""
+    if locale.is_empty() { locale = std.sys.Env.var("LC_MESSAGES") ?? "" }
+    if locale.is_empty() { locale = std.sys.Env.var("LANG") ?? "" }
+    entries_in(data_dirs(), locale, std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "", mut errors)
+}
+
+pub fn entries_in(dirs: Vec<str>, locale: str, desktop: str, mut errors: Vec<str>) -> Vec<Item> needs { std.sys.Env, std.sys.Fs } {
+    let items: Vec<Item> = []
+    // The first directory holding an ID wins, even when that entry is hidden.
+    let seen: Set<str> = Set.new()
+    for dir in dirs {
+        let base = std.path.join(dir, "applications")
+        let pending: Vec<str> = [""]
+        while (try pending.pop()).ok() is .Some(sub) {
+            let here = if sub.is_empty() { base.clone() } else { std.path.join(base, sub) }
+            let listing: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(here)? } catch {
+                e => { if !missing(e) { errors.push("$here: ${e.kind}") }; [] }
+            }
+            for entry in listing {
+                let rel = if sub.is_empty() { entry.name.clone() } else { std.path.join(sub, entry.name) }
+                if !entry.name.ends_with(".desktop") {
+                    if entry.kind is .Dir { pending.push(rel) }
+                    continue
+                }
+                let id = rel.replace("/", "-")
+                if !seen.insert(id.clone()) { continue }
+                let path = std.path.join(base, rel)
+                try {
+                    if parse_entry(std.sys.Fs.read_text(path)?, path, locale, desktop) is .Some(item) { items.push(Item { id, ..item }) }
+                } catch {
+                    std.sys.IoError { kind, .. } => errors.push("$path: $kind")
+                    std.Malformed { .. } => errors.push("$path: not UTF-8")
+                }
+            }
+        }
+    }
+    items
+}
+
+priv fn field(keys: Map<str, str>, key: str) -> str { keys.lookup(key) ?? "" }
+
+// How well `Key[tag]` fits the locale: 0 for no match, 1 for the plain key.
+priv fn locale_rank(tag: str, locale: str) -> u64 {
+    if tag.is_empty() { return 1 }
+    let full = locale[0..(locale.find(".") ?? locale.len())].clone()
+    let lang = full[0..(full.find("_") ?? full.len())].clone()
+    if tag == full { 3 } else if tag == lang { 2 } else { 0 }
+}
+
+priv fn listed(list: str, desktop: str) -> bool {
+    for name in desktop.split(":") { if !name.is_empty() && list.split(";").contains(name) { return true } }
+    false
+}
+
+pub fn parse_entry(text: str, path: str, locale: str, desktop: str) -> Option<Item> needs { std.sys.Env, std.sys.Fs } {
+    let keys: Map<str, str> = Map.new()
+    let ranks: Map<str, u64> = Map.new()
+    let inside = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") { inside = line == "[Desktop Entry]"; continue }
+        if !inside || line.starts_with("#") { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { continue }
+        let key = line[0..eq].trim()
+        let tag = ""
+        let open = key.find("[") ?? key.len()
+        if open < key.len() && key.ends_with("]") {
+            tag = key[open + 1..key.len() - 1].clone()
+            key = key[0..open].clone()
+        }
+        let rank = locale_rank(tag, locale)
+        if rank > (ranks.lookup(key) ?? 0) {
+            ranks.insert(key.clone(), rank)
+            keys.insert(move key, line[eq + 1..line.len()].trim())
+        }
+    }
+    if field(keys, "Type") != "Application" || field(keys, "Hidden") == "true" || field(keys, "NoDisplay") == "true" { return .None }
+    if keys.contains("OnlyShowIn") && !listed(field(keys, "OnlyShowIn"), desktop) { return .None }
+    if listed(field(keys, "NotShowIn"), desktop) { return .None }
+    let try_exec = unescape(field(keys, "TryExec"))
+    if !try_exec.is_empty() && std.sys.which(try_exec, .AllowScripts) is .None { return .None }
+    let name = unescape(field(keys, "Name"))
+    let icon = unescape(field(keys, "Icon"))
+    let argv = split_exec(unescape(field(keys, "Exec")), name, icon, path)
+    if name.is_empty() || argv.is_empty() { return .None }
+    if field(keys, "Terminal") == "true" {
+        let wrapped = terminal()
+        for arg in move argv { wrapped.push(arg) }
+        argv = move wrapped
+    }
+    let detail = unescape(field(keys, "Comment"))
+    if detail.is_empty() { detail = unescape(field(keys, "GenericName")) }
+    let generic = field(keys, "GenericName")
+    let keywords = field(keys, "Keywords")
+    let extra = "$generic $keywords"
+    .Some(Item { name, detail, extra, icon, argv })
+}
+
+priv fn terminal() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("TERMINAL") is .Some(term) && !term.is_empty() { return [term, "-e"] }
+    if std.sys.which("xdg-terminal-exec", .AllowScripts) is .Some(_) { return ["xdg-terminal-exec"] }
+    for term in ["ghostty", "kitty", "alacritty", "foot", "konsole", "xterm"] {
+        if std.sys.which(term, .AllowScripts) is .Some(_) { return [term.clone(), "-e"] }
+    }
+    ["xterm", "-e"]
+}
+
+priv fn unescape(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < s.len() {
+            i += 1
+            let c = s.byte(i)
+            match c {
+                's' => out.push_byte(' ')
+                'n' => out.push_byte('\n')
+                't' => out.push_byte('\t')
+                'r' => out.push_byte('\r')
+                '\\' => out.push_byte('\\')
+                _ => { out.push_byte('\\'); out.push_byte(c) }
+            }
+        } else { out.push_byte(b) }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// `Exec` as an argument vector: quoting per the desktop entry spec, file and URL codes dropped.
+pub fn split_exec(exec: str, name: str, icon: str, path: str) -> Vec<str> {
+    let argv: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let started = false
+    let quoted = false
+    let i: u64 = 0
+    while i < exec.len() {
+        let b = exec.byte(i)
+        let next: u8 = if i + 1 < exec.len() { exec.byte(i + 1) } else { 0 }
+        if b == '"' { quoted = !quoted; started = true }
+        else if quoted && b == '\\' && next != 0 { word.push_byte(next); i += 1 }
+        else if !quoted && (b == ' ' || b == '\t' || b == '\n') {
+            if started { argv.push(std.mem.replace(mut word, std.bytes.Bytes.new()).into_str_lossy()) }
+            started = false
+        }
+        else if !quoted && b == '%' {
+            i += 1
+            match next {
+                '%' => { word.push_byte('%'); started = true }
+                'c' => { word.push_str(name); started = true }
+                'k' => { word.push_str(path); started = true }
+                'i' => if !icon.is_empty() { argv.push("--icon"); word.push_str(icon); started = true }
+                _ => {}
+            }
+        }
+        else { word.push_byte(b); started = true }
+        i += 1
+    }
+    if started { argv.push(word.into_str_lossy()) }
+    argv
+}
+
+/// Starts `argv` in its own session, so it outlives the launcher.
+pub fn launch(argv: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    })?
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child: kept, error } = move e
+            std.sys.IoChild.abort(move kept)
+            fail error
+        }
+    }
+}

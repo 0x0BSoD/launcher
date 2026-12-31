@@ -1,43 +1,50 @@
 # Launcher
 
-A small macOS application launcher built with Rust and Iced. Runs as a native
-window without XQuartz. Iced draws its own widgets; this is not an AppKit UI.
+A small application launcher for Linux (Wayland) and macOS, written in
+[Blood](https://github.com/anomalyco/blood). It also answers the `-dmenu` calls that
+scripts make to Rofi.
+
+Blood is pre-alpha and may break compatibility in any release, so `package.blood` pins
+version 0.0.29. The macOS build has not been run yet.
 
 ## Run
 
-Install a current stable Rust toolchain and Apple's command-line developer tools,
-then run:
+On Linux x86-64 with Nix, `shell.nix` provides the compiler, clang and wgpu-native. On
+macOS 15+ (Apple Silicon), install Blood and the Xcode Command Line Tools and run the
+command inside the quotes directly.
 
 ```sh
-cargo run --release
+nix-shell --run "blood build launcher.main -o launcher"
+./launcher
 ```
 
-Type to fuzzy-search application names. Use Up/Down to select, Enter to open,
-Escape to quit, or click a result. Successful launches close the launcher.
-Applications are opened with `/usr/bin/open`, without a shell.
+| Call | Does |
+|---|---|
+| `launcher`, `launcher -show drun` | lists `.desktop` entries on Linux, `.app` bundles on macOS |
+| `launcher -dmenu [-p PROMPT] [-format i\|s] [-no-custom]` | picks a line from stdin; exits 1 on Escape |
 
-At startup it recursively scans `/Applications` and `$HOME/Applications`, follows
-symlinks with cycle detection, deduplicates resolved paths, and stops descending
-when it finds an `.app` bundle. Names come from bundle filenames. Missing folders
-are ignored; other scan failures are reported in the terminal and UI.
+`-i` and `-theme FILE` are accepted and ignored: matching never depends on case, and
+colors come from the configuration below.
 
-The launcher runs on demand, with no background service or filesystem watcher.
-App packaging and an AeroSpace global shortcut are described below. Restart to
-refresh the index.
-`/System/Applications` is outside the initial search scope.
+Type to fuzzy-search. Use Up/Down to select, Enter to open, Escape to quit, or click a
+result. Successful launches close the launcher; failures are shown in the window.
+Applications start without a shell. The launcher runs on demand, with no background
+service; restart it to refresh the list.
+
+Applications started most often come first, and win ties while searching. The counts live
+in `$XDG_STATE_HOME/launcher/launches` (`~/.local/state` by default); delete the file to
+reset them.
+
+On Linux the icon theme comes from `~/.config/gtk-3.0/settings.ini`. On macOS the
+launcher scans `/Applications` and `$HOME/Applications`, and converts bundle icons with
+`sips` into `$XDG_CACHE_HOME/launcher/icons` (`~/.cache` by default). Missing or
+unsupported icons show a placeholder.
 
 ## Check
 
 ```sh
-cargo fmt --check
-cargo test
-cargo clippy --all-targets -- -D warnings
+nix-shell --run "blood check && blood test"
 ```
-
-Icons are resolved from `CFBundleIconFile` in XML or binary `Contents/Info.plist`,
-with an implicit `.icns` extension when omitted. macOS `sips` converts them in
-the background; temporary files are removed after decoding. Missing, invalid,
-or asset-catalog-only icons display a placeholder.
 
 ## Configuration
 
@@ -52,13 +59,12 @@ roundEdges: true
 Set `false` for square window corners; `true` (default) uses a 16-pixel radius.
 The format is one `key: value` per line with optional `#` comments, not full YAML.
 Missing files use defaults; invalid settings report an error in the terminal
-and use defaults. Restart after editing. Escape closes immediately even while
-the search input is focused.
+and use defaults. Restart after editing.
 
-
-The launcher follows macOS light/dark appearance, including changes while open.
+Light or dark is read once at startup: from the system appearance on macOS, and from
+`gtk-application-prefer-dark-theme` in `~/.config/gtk-3.0/settings.ini` on Linux.
 Defaults are [Catppuccin](https://catppuccin.com/palette/) Mocha for dark and Latte
-for light; unavailable system appearance falls back to dark. Override any colors:
+for light; without a system setting the launcher is dark. Override any colors:
 
 ```text
 dark.background: #1e1e2e
@@ -71,7 +77,7 @@ light.accent: #1e66f5
 
 Colors must be unquoted `#RRGGBB` values (case insensitive). Background controls
 the panel, foreground controls normal text, and accent controls selection and
-focus. Input surfaces and hover states are derived by Iced from this palette.
+focus. Input surfaces and hover states are derived from this palette.
 Missing or invalid colors retain that appearance's default for that color; invalid
 colors also log a warning. Unknown keys, duplicates, or malformed lines reject the
 configuration and restore all defaults. Custom colors are used as supplied; choose
@@ -89,8 +95,7 @@ This builds a release binary and installs an ad-hoc-signed bundle at
 `/Applications/Launcher.app`. It refuses to overwrite an existing application.
 Move an old installation aside before updating. If /Applications is not writable,
 use `./scripts/install.sh "$HOME/Applications"` and adjust the shortcut path below.
-The build currently uses cached Cargo dependencies (`--offline`); run `cargo fetch`
-first on a new machine. To only build the bundle, run `./scripts/package.sh`;
+To only build the bundle, run `./scripts/package.sh`;
 the result is `target/bundle/Launcher.app`. Signing is local, not notarization
 for distribution.
 

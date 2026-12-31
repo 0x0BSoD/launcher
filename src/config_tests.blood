@@ -1,0 +1,32 @@
+namespace launcher.config
+
+test "colors override independently and preserve comments" {
+    provide { std.sys.Stdio.Null } {
+        let c = parse("roundEdges: false # square\ndark.background: #010203 # background\nlight.foreground: #AbCdEf\ndark.accent: invalid")?
+        assert !c.round_edges
+        assert c.dark.background == 0x010203
+        assert c.light.foreground == 0xabcdef
+        assert c.dark.accent == Config {}.dark.accent
+        for bad in ["#fff", "#12345678", "#gggggg", "123456", "#é1234", ""] { assert parse_color(bad) is .None }
+    }
+}
+
+test "the example matches the defaults" {
+    provide { std.sys.Host } {
+        assert parse(std.sys.Fs.read_text("config/config")?)? == Config {}
+    }
+}
+
+test "malformed files are rejected" {
+    provide { std.sys.Stdio.Null } {
+        for bad in ["roundEdges: yes", "roundEdges: true\nroundEdges: false", "typo: true", "roundEdges=true"] {
+            assert (try parse(bad)) is .Err(_)
+        }
+    }
+}
+
+test "xdg paths need to be absolute" {
+    assert xdg_dir(.Some("/custom"), .Some("/home/t"), ".config") == .Some("/custom")
+    assert xdg_dir(.Some("relative"), .Some("/home/t"), ".config") == .Some("/home/t/.config")
+    assert xdg_dir(.None, .None, ".config") == .None
+}

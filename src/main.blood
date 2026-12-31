@@ -1,0 +1,266 @@
+/// The launcher window: a search field over a short list of rows.
+namespace launcher
+
+const WIDTH: f32 = 680.0
+const VISIBLE: u64 = 6
+const ROW: f32 = 62.0
+// Field, count line, gaps and window padding.
+const CHROME: f32 = 128.0
+// How long the window takes to fade out, in milliseconds.
+const FADE_MS: i64 = 110
+
+pub enum Msg {
+    Start
+    Query(str)
+    Up
+    Down
+    Accept
+    Pick(u64)
+    Cancel
+    Quit
+}
+
+pub struct State {
+    pub args: launcher.args.Args
+    pub items: Vec<launcher.catalog.Item>
+    pub icons: Vec<ui.ImageId>
+    pub matches: Vec<u64>
+    pub query: str = ""
+    pub selected: u64 = 0
+    pub error: str = ""
+    /// Where starts are counted; empty for nowhere.
+    pub history: str = ""
+    pub closing: bool = false
+    pub answer: Answer = .None
+    pub colors: launcher.config.Palette
+    pub theme: ui.tokens.Theme
+    pub radius: f32
+    /// Whether the system draws a blurred backdrop behind the window.
+    pub glass: bool = false
+}
+
+/// What `-dmenu` prints on exit.
+@derive(Eq, Show)
+pub enum Answer {
+    None
+    Row(u64)
+    Custom(str)
+}
+
+pub fn State.new(move args: launcher.args.Args, move items: Vec<launcher.catalog.Item>, config: launcher.config.Config, light: bool) -> State {
+    let matches = launcher.catalog.search(items, "")
+    State {
+        icons: Vec.filled<ui.ImageId>(items.len(), ui.ImageId.none())
+        args: move args, items: move items, matches: move matches
+        colors: if light { config.light } else { config.dark }
+        theme: if light { .Light } else { .Dark }
+        radius: config.radius()
+    }
+}
+
+fn close(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.closing { return }
+    s.closing = true
+    cmds.after(std.time.millis(FADE_MS), .Quit)
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match move msg {
+        .Start => cmds.focus(ui.key("root").child("search"))
+        .Query(q) => {
+            s.matches = launcher.catalog.search(s.items, q)
+            s.query = q
+            s.selected = 0
+        }
+        .Up => if s.selected > 0 { s.selected -= 1 }
+        .Down => if s.selected + 1 < s.matches.len() { s.selected += 1 }
+        .Accept => if s.selected < s.matches.len() {
+            let row = s.matches[s.selected]
+            pick(mut s, row, mut cmds)
+        } else if s.args.dmenu && !s.args.only_rows {
+            s.answer = .Custom(s.query.clone())
+            close(mut s, mut cmds)
+        }
+        .Pick(row) => pick(mut s, row, mut cmds)
+        .Cancel => close(mut s, mut cmds)
+        .Quit => cmds.quit()
+    }
+    cmds
+}
+
+fn pick(mut s: State, row: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if s.closing { return }
+    if s.args.dmenu {
+        s.answer = .Row(row)
+        close(mut s, mut cmds)
+        return
+    }
+    try {
+        launcher.catalog.launch(s.items[row].argv)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let name = s.items[row].name.clone()
+            s.error = "Could not open $name: $kind"
+            return
+        }
+    }
+    close(mut s, mut cmds)
+    if s.history.is_empty() { return }
+    // The application is already running, so a history failure only warns.
+    try { launcher.history.record(s.history, s.items[row].id)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("${s.history}: $kind")
+        std.Malformed { .. } => std.sys.Stdio.eprintln("${s.history}: not UTF-8")
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let text = ui.Color.from_rgb(s.colors.foreground, 1.0)
+    let accent = ui.Color.from_rgb(s.colors.accent, 1.0)
+    let back = ui.Color.from_rgb(s.colors.background, if s.glass { 0.35 } else { 0.95 })
+    let root = v.style(ui.Style {
+        pad: ui.Insets.all(20.0), radius: s.radius, bg: .Some(back)
+        border_w: 1.0, border: .Some(text.with_alpha(0.12))
+        opacity: if s.closing { 0.0 } else { 1.0 }, animate: true, fade_enter: true, group_opacity: true
+    })
+    let field = v.style(ui.Style {
+        pad: ui.Insets.xy(14.0, 10.0), radius: 12.0, bg: .Some(text.with_alpha(0.06))
+        border_w: 1.0, border: .Some(accent.with_alpha(0.7))
+        color: .Some(if s.query.is_empty() { text.with_alpha(0.4) } else { text }), font: ui.Font.sized(22.0, ui.FACE_REGULAR)
+    })
+    let muted = v.style(ui.Style { color: .Some(text.with_alpha(0.5)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let title = v.style(ui.Style { color: .Some(text), font: ui.Font.sized(18.0, ui.FACE_REGULAR) })
+    let detail = v.style(ui.Style { color: .Some(text.with_alpha(0.5)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let missing = v.style(ui.Style { radius: 8.0, bg: .Some(text.with_alpha(0.08)) })
+    let hint = if !s.args.prompt.is_empty() { s.args.prompt.clone() } else if s.args.dmenu { "Search…" } else { "Search applications…" }
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.field("search", hint, s.query, ui.FieldSpec { h: .Fixed(50.0), style: field }) { move q => .Query(move q) }
+        v.on_key(.Up, ui.Mods {}, .Up)
+        v.on_key(.Down, ui.Mods {}, .Down)
+        v.on_key(.Enter, ui.Mods {}, .Accept)
+        v.on_key(.Escape, ui.Mods {}, .Cancel)
+        v.key(.Escape, ui.Mods {}, .Cancel)
+        let count = s.matches.len()
+        let status = if !s.error.is_empty() { s.error.clone() }
+            else if s.args.dmenu { "$count rows · ↑ ↓ select · Enter accept · Esc quit" }
+            else { "$count applications · ↑ ↓ select · Enter open · Esc quit" }
+        v.text("status", ui.tokens.fit(status, 88, .Right), muted)
+        let first = if s.selected >= VISIBLE { s.selected + 1 - VISIBLE } else { 0 }
+        v.col("rows", ui.Box {}) { mut v =>
+            for at in first..std.num.min(first + VISIBLE, count) {
+                let row = s.matches[at]
+                let item = s.items[row]
+                let on = at == s.selected
+                let style = v.style(ui.Style {
+                    pad: ui.Insets.xy(10.0, 8.0), radius: 12.0, border_w: 1.0
+                    bg: .Some(accent.with_alpha(if on { 0.28 } else { 0.0 }))
+                    border: .Some(accent.with_alpha(if on { 0.55 } else { 0.0 }))
+                    hover_bg: .Some(if on { accent.with_alpha(0.28) } else { text.with_alpha(0.06) })
+                })
+                v.row_ix(row, ui.Box { h: .Fixed(ROW), gap: 12.0, align: .Center, style }) { mut v =>
+                    v.on_click(.Pick(row))
+                    if !s.args.dmenu {
+                        let size = ui.Size { w: 36.0, h: 36.0 }
+                        if s.icons[row].is_none() { v.rect("icon", ui.Box { w: .Fixed(36.0), h: .Fixed(36.0), style: missing }) }
+                        else { v.image("icon", size, s.icons[row]) }
+                    }
+                    v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("name", ui.tokens.fit(item.name, 58, .Right), title)
+                        if !item.detail.is_empty() { v.text("detail", ui.tokens.fit(item.detail, 90, .Right), detail) }
+                    }
+                }
+            }
+        }
+        if count == 0 { v.text("empty", if s.args.dmenu { "No matches" } else { "No applications found" }, muted) }
+    }
+}
+
+/// `true` for light: `AppleInterfaceStyle` on macOS, GTK's dark preference elsewhere.
+fn prefers_light() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let cmd = std.sys.command("/usr/bin/defaults")
+        for arg in ["read", "-g", "AppleInterfaceStyle"] { cmd.args.push(arg.clone()) }
+        // The key exists only in dark mode, so `defaults` fails in light mode.
+        return try { let _ = std.sys.Process.run(cmd)?; false } catch { std.sys.Nonzero { .. } => true, std.sys.IoError { .. } => false }
+    }
+    launcher.icons.gtk_setting("gtk-application-prefer-dark-theme") == .Some("0")
+}
+
+/// Runs the window until it closes; `false` when it could not open.
+fn show(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost } {
+    let shown = std.num.clamp(s.items.len(), 1, VISIBLE)
+    let height = CHROME + ROW * shown.to_f32()
+    let sh = ui.Window.open_layer(WIDTH, height, "Launcher", s.theme, .FloatingPanel { focus: .Activating }, ui.WaylandOptions { layer: .Some(.Overlay), keyboard: .Exclusive })
+    if !sh.is_open() { return false }
+    let look: ui.GlassAppearance = if s.theme is .Light { .Light } else { .Dark }
+    s.glass = sh.set_glass(ui.GlassKnobs { appearance: look, ..ui.GlassKnobs.glass(.Regular, s.radius) })
+    let w = ui.Scene.open<Msg>(64, WIDTH, height)
+    let text = ui.OutlineText {}
+    let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let names: Vec<str> = if s.args.dmenu { [] } else { [item.icon.clone() for item in s.items] }
+    let source = launcher.icons.Source.detect()
+    let loaded = std.sync.Channel.new<launcher.icons.Loaded>(0)
+    let stop = Atomic.new(false)
+    scope {
+        let loader = fork { launcher.icons.load_all(names, source, loaded, stop) }
+        let loading = true
+        ui.dispatch_with(mut w, mut s, .Start, draw, on)
+        loop {
+            let kind = w.step_host_with(s, mut sh, draw)
+            if !(kind is .Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+            let wait: u64 = if loading || w.wants_frame() || s.closing { 8 } else { 1000 }
+            let open = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 16)
+                sh.poll_inputs_with(wait, mut into, mut w, mut s, text, draw, on)
+            }
+            if !open { break }
+            loading = !std.tasks.Task.is_finished(loader)
+            while loaded.try_recv() is .Ok(icon) {
+                s.icons[icon.item] = sh.upload_image(icon.pixels.rgba, icon.pixels.w, icon.pixels.h)
+                w.invalidate()
+            }
+        }
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move loader)
+    }
+    std.sync.Channel.release(move loaded)
+    sh.close()
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.WaylandHost } {
+        let args = try { launcher.args.parse(std.os.args())? } catch {
+            launcher.args.Usage { message } => { std.sys.Stdio.eprintln("launcher: $message"); return 2 }
+        }
+        let raw: Vec<Vec<u8>> = []
+        let errors: Vec<str> = []
+        let items: Vec<launcher.catalog.Item> = []
+        if args.dmenu {
+            try { raw = launcher.args.rows(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.view_of()) } catch {
+                std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("launcher: stdin: $kind"); return 2 }
+            }
+            for row in raw { items.push(launcher.catalog.Item { name: row.clone().into_str_lossy().replace("\t", "  ") }) }
+        }
+        let history = if args.dmenu { "" } else { launcher.history.file() ?? "" }
+        if !args.dmenu {
+            items = launcher.catalog.discover(mut errors)
+            try { launcher.history.sort(mut items, launcher.history.load(history)?) } catch {
+                std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("$history: $kind")
+                std.Malformed { .. } => std.sys.Stdio.eprintln("$history: not UTF-8")
+            }
+        }
+        for e in errors { std.sys.Stdio.eprintln(e) }
+        let s = State.new(move args, move items, launcher.config.load(), prefers_light())
+        s.history = history
+        if errors.len() > 0 { s.error = "Some entries could not be read; see terminal output." }
+        if !show(mut s) { std.sys.Stdio.eprintln("launcher: could not open a window"); return 2 }
+        if !s.args.dmenu { return 0 }
+        let line: Vec<u8> = match s.answer {
+            .None => return 1
+            .Row(row) => if s.args.index { std.bytes.of_str("$row") } else { raw[row].clone() }
+            .Custom(q) => std.bytes.of_str(if s.args.index { "-1" } else { q })
+        }
+        line.push('\n')
+        try { std.sys.Stdio.write_out(line)?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+}
