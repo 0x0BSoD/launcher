@@ -1,0 +1,56 @@
+/// Clipboard history on Wayland: `cliphist` stores it, `wl-copy` puts an entry back.
+namespace launcher.clipboard
+
+@derive(Eq, Show)
+pub struct Failed { pub message: str }
+
+/// Newest first. Images appear as cliphist's `[[ binary data … ]]` line.
+pub fn list() -> Vec<launcher.catalog.Item> needs { std.sys.Process } fails { Failed } {
+    parse(output(["cliphist", "list"])?.into_str_lossy())
+}
+
+/// `id<TAB>preview` lines.
+pub fn parse(text: str) -> Vec<launcher.catalog.Item> {
+    let items: Vec<launcher.catalog.Item> = []
+    for line in text.lines() {
+        let tab = line.find("\t") ?? line.len()
+        if tab == line.len() { continue }
+        items.push(launcher.catalog.Item { id: line[0..tab].clone(), name: line[tab + 1..line.len()].clone().replace("\t", "  ") })
+    }
+    items
+}
+
+/// Copies the whole stored entry, not its preview.
+pub fn copy(id: str) needs { std.sys.Process } fails { Failed } {
+    let bytes = output(["cliphist", "decode", id.clone()])?
+    try {
+        // wl-copy stays behind to serve the clipboard, so it must not inherit a captured pipe.
+        let child = std.sys.spawn_io(std.sys.command("wl-copy"), std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+        })?
+        let wrote: Result<(), std.sys.IoError> = try child.write_all(bytes)
+        if wrote is .Err(error) {
+            std.sys.IoChild.abort(move child)
+            fail error
+        }
+        child.close_stdin()
+        let exit = std.sys.IoChild.wait(move child)?
+        if exit != .Code(0) { fail Failed { message: "wl-copy failed" } }
+    } catch {
+        std.sys.IoError { kind, .. } => fail unavailable("wl-copy", kind)
+        _ => ?
+    }
+}
+
+priv fn unavailable(program: str, kind: std.sys.IoKind) -> Failed {
+    Failed { message: if kind is .NotFound { "Clipboard history needs $program, which is not installed" } else { "$program: $kind" } }
+}
+
+priv fn output(argv: Vec<str>) -> std.bytes.Bytes needs { std.sys.Process } fails { Failed } {
+    let program = argv[0].clone()
+    let cmd = std.sys.command(program)
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    let out = try { std.sys.run_bytes(cmd, 0)? } catch { std.sys.IoError { kind, .. } => fail unavailable(program, kind) }
+    if out.status != .Code(0) || out.truncated { fail Failed { message: "$program could not read the clipboard history" } }
+    std.bytes.Bytes.from_vec(move out.stdout)
+}
