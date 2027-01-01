@@ -91,6 +91,20 @@ colors also log a warning. Unknown keys, duplicates, or malformed lines reject t
 configuration and restore all defaults. Custom colors are used as supplied; choose
 contrasting foreground/background colors. The complete example is `config/config`.
 
+## Install with Nix
+
+On Linux x86-64, add the flake to your inputs and install
+`inputs.launcher.packages.x86_64-linux.default`:
+
+```nix
+launcher = {
+  url = "github:0x0bsod/launcher";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+After changing `package.lock`, update `outputHash` in `nix/package.nix`.
+
 ## Install as a macOS app
 
 From this repository:
