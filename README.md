@@ -35,6 +35,14 @@ Applications started most often come first, and win ties while searching. The co
 in `$XDG_STATE_HOME/launcher/launches` (`~/.local/state` by default); delete the file to
 reset them.
 
+With an empty search field, the arrow keys switch lists:
+
+- Left: clipboard history, newest first; Enter copies the entry. It needs
+  [cliphist](https://github.com/sentriz/cliphist) recording the clipboard and `wl-copy`, so it
+  works only on Wayland.
+- Right: favorites. Ctrl+D adds the selected application or removes it, and `★` marks favorites
+  among all applications. They live in `$XDG_STATE_HOME/launcher/favorites`, one ID per line.
+
 On Linux the icon theme comes from `~/.config/gtk-3.0/settings.ini`. On macOS the
 launcher scans `/Applications` and `$HOME/Applications`, and converts bundle icons with
 `sips` into `$XDG_CACHE_HOME/launcher/icons` (`~/.cache` by default). Missing or

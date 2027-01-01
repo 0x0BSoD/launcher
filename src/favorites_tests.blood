@@ -1,0 +1,13 @@
+namespace launcher.favorites
+
+test "toggling adds, then removes, and survives a reload" {
+    provide { std.sys.MemFs } {
+        let path = "/s/launcher/favorites"
+        assert load(path)?.len() == 0
+        toggle(path, "a.desktop")?
+        assert toggle(path, "b.desktop")?.len() == 2
+        toggle(path, "a.desktop")?
+        let left = load(path)?
+        assert left.len() == 1 && left.contains("b.desktop")
+    }
+}

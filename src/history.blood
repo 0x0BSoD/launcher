@@ -1,9 +1,10 @@
 /// How often each application was started: `count<TAB>id` lines in `$XDG_STATE_HOME/launcher/launches`.
 namespace launcher.history
 
-pub fn file() -> Option<str> needs { std.sys.Env } {
+/// A file in the launcher's state directory.
+pub fn file(name: str) -> Option<str> needs { std.sys.Env } {
     let .Some(dir) = launcher.config.xdg_dir(std.sys.Env.var("XDG_STATE_HOME"), std.sys.Env.var("HOME"), ".local/state") else { return .None }
-    .Some(std.path.join(dir, "launcher/launches"))
+    .Some(std.path.join(dir, "launcher/$name"))
 }
 
 /// A missing file is an empty history; lines that do not parse are skipped.

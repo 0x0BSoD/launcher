@@ -1,0 +1,8 @@
+namespace launcher.clipboard
+
+test "rows split into an id and a preview" {
+    let items = parse("12\thello\tworld\n11\t[[ binary data 3 KiB png 8x8 ]]\njunk\n")
+    assert items.len() == 2
+    assert items[0].id == "12" && items[0].name == "hello  world"
+    assert items[1].id == "11"
+}

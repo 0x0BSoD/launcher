@@ -1,0 +1,25 @@
+/// Favorite applications: one ID per line in `$XDG_STATE_HOME/launcher/favorites`.
+namespace launcher.favorites
+
+/// A missing file is an empty set.
+pub fn load(path: str) -> Set<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let ids: Set<str> = Set.new()
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return ids
+        _ => ?
+    }
+    for line in text.lines() { if !line.is_empty() { ids.insert(line.clone()) } }
+    ids
+}
+
+/// Adds `id`, or removes it when present, and returns the saved set. Rereads the file, so changes
+/// from another window are kept.
+pub fn toggle(path: str, id: str) -> Set<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let ids = load(path)?
+    if !ids.remove(id) { ids.insert(id.clone()) }
+    let out = ""
+    for each in ids.items_view() { out.push("$each\n") }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(out))?
+    ids
+}

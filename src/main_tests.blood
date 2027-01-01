@@ -71,3 +71,41 @@ test "a started program is counted" {
         assert std.sys.Fs.read_text(s.history)? == "1\ttrue.desktop\n"
     }
 }
+
+fn apps() -> State {
+    let items: Vec<launcher.catalog.Item> = [launcher.catalog.Item { name: name.clone(), id: name.clone() } for name in ["Ark", "Blender", "Firefox"]]
+    State.new(launcher.args.Args {}, move items, launcher.config.Config {}, false)
+}
+
+test "Ctrl+D adds a favorite, the right arrow lists it, and Ctrl+D removes it there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launcher")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = apps()
+        s.favorites_file = std.path.join(std.r#test.TempDir.path(dir), "favorites")
+        let ctrl_d: ui.Input = .Key { key: .Char { ch: 'd' }, mods: control() }
+        press(mut s, [.Key { key: .Down }, ctrl_d.clone(), .Key { key: .Right }])
+        assert s.page == .Favorites && s.matches == [1]
+        assert std.sys.Fs.read_text(s.favorites_file)? == "Blender\n"
+        press(mut s, [ctrl_d])
+        assert s.matches.is_empty() && s.favorites.len() == 0
+        press(mut s, [.Key { key: .Left }])
+        assert s.page == .Apps && s.matches.len() == 3
+    }
+}
+
+test "arrows stay in the text once something is typed" {
+    provide { std.sys.Host } {
+        let s = apps()
+        press(mut s, [.Commit { text: "ar" }, .Key { key: .Right }, .Key { key: .Left }, .Commit { text: "x" }])
+        assert s.page == .Apps && s.query == "axr"
+    }
+}
+
+test "a menu has no other pages" {
+    provide { std.sys.Host } {
+        let s = menu(true)
+        press(mut s, [.Key { key: .Left }, .Key { key: .Right }])
+        assert s.page == .Apps && s.matches.len() == 3
+    }
+}

@@ -9,8 +9,16 @@ const CHROME: f32 = 128.0
 // How long the window takes to fade out, in milliseconds.
 const FADE_MS: i64 = 110
 
+/// The lists the arrow keys move between, left to right.
+@derive(Copy, Eq, Show)
+pub enum Page { Clipboard, Apps, Favorites }
+
 pub enum Msg {
     Start
+    Left
+    Right
+    /// Adds the selected application to the favorites, or removes it.
+    Star
     Query(str)
     Up
     Down
@@ -24,6 +32,12 @@ pub struct State {
     pub args: launcher.args.Args
     pub items: Vec<launcher.catalog.Item>
     pub icons: Vec<ui.ImageId>
+    pub page: Page = .Apps
+    pub clips: Vec<launcher.catalog.Item> = []
+    pub favorites: Set<str> = Set.new()
+    /// Where favorites are kept; empty for nowhere.
+    pub favorites_file: str = ""
+    /// Rows of the current page's list, best match first.
     pub matches: Vec<u64>
     pub query: str = ""
     pub selected: u64 = 0
@@ -58,6 +72,39 @@ pub fn State.new(move args: launcher.args.Args, move items: Vec<launcher.catalog
     }
 }
 
+/// Searches the current page's list again.
+fn refresh(mut s: State) {
+    s.matches = match s.page {
+        .Clipboard => launcher.catalog.search(s.clips, s.query)
+        .Apps => launcher.catalog.search(s.items, s.query)
+        .Favorites => [row for row in launcher.catalog.search(s.items, s.query) if s.favorites.contains(s.items[row].id)]
+    }
+}
+
+fn open(mut s: State, page: Page) needs { std.sys.Process } {
+    if s.args.dmenu || s.page == page { return }
+    s.page = page
+    s.selected = 0
+    s.error = ""
+    if page == .Clipboard {
+        try { s.clips = launcher.clipboard.list()? } catch {
+            launcher.clipboard.Failed { message } => { s.clips = []; s.error = message }
+        }
+    }
+    refresh(mut s)
+}
+
+fn star(mut s: State) needs { std.sys.Fs } {
+    if s.args.dmenu || s.page == .Clipboard || s.selected >= s.matches.len() || s.favorites_file.is_empty() { return }
+    let id = s.items[s.matches[s.selected]].id.clone()
+    try { s.favorites = launcher.favorites.toggle(s.favorites_file, id)?; s.error = "" } catch {
+        std.sys.IoError { kind, .. } => s.error = "Could not save favorites: $kind"
+        std.Malformed { .. } => s.error = "Could not save favorites: the file is not UTF-8"
+    }
+    refresh(mut s)
+    if s.selected > 0 && s.selected >= s.matches.len() { s.selected -= 1 }
+}
+
 fn close(mut s: State, mut cmds: ui.Cmds<Msg>) {
     if s.closing { return }
     s.closing = true
@@ -68,10 +115,13 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     match move msg {
         .Start => cmds.focus(ui.key("root").child("search"))
         .Query(q) => {
-            s.matches = launcher.catalog.search(s.items, q)
             s.query = q
             s.selected = 0
+            refresh(mut s)
         }
+        .Left => open(mut s, if s.page == .Favorites { .Apps } else { .Clipboard })
+        .Right => open(mut s, if s.page == .Clipboard { .Apps } else { .Favorites })
+        .Star => star(mut s)
         .Up => if s.selected > 0 { s.selected -= 1 }
         .Down => if s.selected + 1 < s.matches.len() { s.selected += 1 }
         .Accept => if s.selected < s.matches.len() {
@@ -95,6 +145,12 @@ fn pick(mut s: State, row: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         close(mut s, mut cmds)
         return
     }
+    if s.page == .Clipboard {
+        try { launcher.clipboard.copy(s.clips[row].id)?; close(mut s, mut cmds) } catch {
+            launcher.clipboard.Failed { message } => s.error = message
+        }
+        return
+    }
     try {
         launcher.catalog.launch(s.items[row].argv)?
     } catch {
@@ -112,6 +168,9 @@ fn pick(mut s: State, row: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         std.Malformed { .. } => std.sys.Stdio.eprintln("${s.history}: not UTF-8")
     }
 }
+
+/// The physical Ctrl key: `ui` reports it as `cmd` everywhere but macOS, where `ctrl` would be Super.
+fn control() -> ui.Mods { if std.os.target() is .MacOs { ui.Mods { ctrl: true } } else { ui.Mods { cmd: true } } }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let text = ui.Color.from_rgb(s.colors.foreground, 1.0)
@@ -131,24 +190,37 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let title = v.style(ui.Style { color: .Some(text), font: ui.Font.sized(18.0, ui.FACE_REGULAR) })
     let detail = v.style(ui.Style { color: .Some(text.with_alpha(0.5)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     let missing = v.style(ui.Style { radius: 8.0, bg: .Some(text.with_alpha(0.08)) })
-    let hint = if !s.args.prompt.is_empty() { s.args.prompt.clone() } else if s.args.dmenu { "Search…" } else { "Search applications…" }
+    let hint = if !s.args.prompt.is_empty() { s.args.prompt.clone() } else if s.args.dmenu { "Search…" } else {
+        match s.page { .Clipboard => "Search clipboard…", .Apps => "Search applications…", .Favorites => "Search favorites…" }
+    }
     v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
         v.field("search", hint, s.query, ui.FieldSpec { h: .Fixed(50.0), style: field }) { move q => .Query(move q) }
         v.on_key(.Up, ui.Mods {}, .Up)
         v.on_key(.Down, ui.Mods {}, .Down)
         v.on_key(.Enter, ui.Mods {}, .Accept)
         v.on_key(.Escape, ui.Mods {}, .Cancel)
+        v.on_key(.Char { ch: 'd' }, control(), .Star)
+        // With text in the field these move its caret instead.
+        if s.query.is_empty() && !s.args.dmenu {
+            v.on_key(.Left, ui.Mods {}, .Left)
+            v.on_key(.Right, ui.Mods {}, .Right)
+        }
         v.key(.Escape, ui.Mods {}, .Cancel)
         let count = s.matches.len()
         let status = if !s.error.is_empty() { s.error.clone() }
             else if s.args.dmenu { "$count rows · ↑ ↓ select · Enter accept · Esc quit" }
-            else { "$count applications · ↑ ↓ select · Enter open · Esc quit" }
+            else { match s.page {
+                .Clipboard => "$count clipboard entries · → applications · Enter copy · Esc quit"
+                .Apps => "$count applications · ← clipboard · → favorites · Ctrl+D favorite · Enter open"
+                .Favorites => "$count favorites · ← applications · Ctrl+D remove · Enter open · Esc quit"
+            } }
         v.text("status", ui.tokens.fit(status, 88, .Right), muted)
         let first = if s.selected >= VISIBLE { s.selected + 1 - VISIBLE } else { 0 }
         v.col("rows", ui.Box {}) { mut v =>
             for at in first..std.num.min(first + VISIBLE, count) {
                 let row = s.matches[at]
-                let item = s.items[row]
+                let item = if s.page == .Clipboard { s.clips[row].clone() } else { s.items[row].clone() }
+                let starred = s.page == .Apps && s.favorites.contains(item.id)
                 let on = at == s.selected
                 let style = v.style(ui.Style {
                     pad: ui.Insets.xy(10.0, 8.0), radius: 12.0, border_w: 1.0
@@ -158,19 +230,29 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 })
                 v.row_ix(row, ui.Box { h: .Fixed(ROW), gap: 12.0, align: .Center, style }) { mut v =>
                     v.on_click(.Pick(row))
-                    if !s.args.dmenu {
+                    if !s.args.dmenu && s.page != .Clipboard {
                         let size = ui.Size { w: 36.0, h: 36.0 }
                         if s.icons[row].is_none() { v.rect("icon", ui.Box { w: .Fixed(36.0), h: .Fixed(36.0), style: missing }) }
                         else { v.image("icon", size, s.icons[row]) }
                     }
                     v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-                        v.text("name", ui.tokens.fit(item.name, 58, .Right), title)
+                        let name = ui.tokens.fit(item.name, 56, .Right)
+                        v.text("name", if starred { "$name ★" } else { name }, title)
                         if !item.detail.is_empty() { v.text("detail", ui.tokens.fit(item.detail, 90, .Right), detail) }
                     }
                 }
             }
         }
-        if count == 0 { v.text("empty", if s.args.dmenu { "No matches" } else { "No applications found" }, muted) }
+        if count == 0 { 
+            let empty = if s.args.dmenu || !s.query.is_empty() { "No matches" } else {
+                match s.page {
+                    .Clipboard => "No clipboard history"
+                    .Apps => "No applications found"
+                    .Favorites => "No favorites yet. Press Ctrl+D on an application to add it."
+                }
+            }
+            v.text("empty", empty, muted)
+        }
     }
 }
 
@@ -187,7 +269,8 @@ fn prefers_light() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 
 /// Runs the window until it closes; `false` when it could not open.
 fn show(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost } {
-    let shown = std.num.clamp(s.items.len(), 1, VISIBLE)
+    // Pages differ in length, so only a plain menu shrinks to its rows.
+    let shown = if s.args.dmenu { std.num.clamp(s.items.len(), 1, VISIBLE) } else { VISIBLE }
     let height = CHROME + ROW * shown.to_f32()
     let sh = ui.Window.open_layer(WIDTH, height, "Launcher", s.theme, .FloatingPanel { focus: .Activating }, ui.WaylandOptions { layer: .Some(.Overlay), keyboard: .Exclusive })
     if !sh.is_open() { return false }
@@ -241,7 +324,7 @@ pub fn main() -> u8 {
             }
             for row in raw { items.push(launcher.catalog.Item { name: row.clone().into_str_lossy().replace("\t", "  ") }) }
         }
-        let history = if args.dmenu { "" } else { launcher.history.file() ?? "" }
+        let history = if args.dmenu { "" } else { launcher.history.file("launches") ?? "" }
         if !args.dmenu {
             items = launcher.catalog.discover(mut errors)
             try { launcher.history.sort(mut items, launcher.history.load(history)?) } catch {
@@ -252,6 +335,13 @@ pub fn main() -> u8 {
         for e in errors { std.sys.Stdio.eprintln(e) }
         let s = State.new(move args, move items, launcher.config.load(), prefers_light())
         s.history = history
+        if !s.args.dmenu {
+            s.favorites_file = launcher.history.file("favorites") ?? ""
+            try { s.favorites = launcher.favorites.load(s.favorites_file)? } catch {
+                std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("${s.favorites_file}: $kind")
+                std.Malformed { .. } => std.sys.Stdio.eprintln("${s.favorites_file}: not UTF-8")
+            }
+        }
         if errors.len() > 0 { s.error = "Some entries could not be read; see terminal output." }
         if !show(mut s) { std.sys.Stdio.eprintln("launcher: could not open a window"); return 2 }
         if !s.args.dmenu { return 0 }
